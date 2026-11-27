@@ -705,6 +705,104 @@ def _apply_re_potential_cap(network, share):
         detail = ', '.join(f"{row.region} {row.상한_GW:.1f}" for row in sub.itertuples())
         print(f"  {tech} 상한 합계 {sub.상한_GW.sum():.1f} GW (잠재량 {sub.잠재량_GW.sum():.0f} GW): {detail}")
 
+PHS_MAX_HOURS = 6.0
+PHS_EFFICIENCY = 0.866
+HEAT_FALLBACK_COST = 0.0
+
+# 지역 시트 ESS 설비비용 식의 고정 비중: 저장부 ×0.6, ESS_Ch·ESS_Disch 각 ×0.2 ('★Unit Cost Projection' ESS(4Hr) 원/kW 기준)
+_ESS_SHEET_STORE_SHARE = 0.6
+_ESS_SHEET_LINK_SHARE = 0.2
+
+
+def _read_ess_cost_split(interface_path):
+    """
+    interface.xlsx '입력시트' ESS 비용 구성 (빈칸이면 기본값)
+      B57 = 기준 시스템 저장시간 h (ESS(4Hr) → 4),  B58 = 저장부 비용 비중 (0~1, 기본 0.6)
+    """
+    out = {'hours': 4.0, 'store_share': _ESS_SHEET_STORE_SHARE}
+    try:
+        import openpyxl as _opxl_ess
+        if not os.path.exists(interface_path):
+            return out
+        wb = _opxl_ess.load_workbook(interface_path, read_only=True, data_only=True)
+        try:
+            if '입력시트' not in wb.sheetnames:
+                return out
+            ws = wb['입력시트']
+            for addr, key, lo, hi in (('B57', 'hours', 0.0, None), ('B58', 'store_share', 0.0, 1.0)):
+                raw = ws[addr].value
+                if raw is None or str(raw).strip() == '':
+                    continue
+                try:
+                    v = float(str(raw).strip())
+                except ValueError:
+                    print(f"[ESS 비용] {addr}={raw!r} 해석 불가 → 기본값 {out[key]}")
+                    continue
+                if v <= lo or (hi is not None and v > hi):
+                    print(f"[ESS 비용] {addr}={v} 범위 밖 → 기본값 {out[key]}")
+                    continue
+                out[key] = v
+        finally:
+            wb.close()
+    except Exception as _e_ess:
+        print(f"[ESS 비용] B57/B58 읽기 실패: {_e_ess} → 기본값")
+    return out
+
+
+def _apply_ess_cost_split(network, opts):
+    """
+    지역 시트의 ESS 비용은 시스템 kW당 비용 C를 저장부 0.6·C (MWh당으로 사용), 충·방전 각 0.2·C (MW당)로 나눈다.
+    저장부는 MWh당이어야 하므로 기준 저장시간 h로 나누고, 비중은 B58(저장부 s, 충·방전 각 (1−s)/2)로 다시 나눈다.
+      저장부 = 시트값 / 0.6 × s / h,   ESS_Ch·ESS_Disch = 시트값 / 0.2 × (1 − s) / 2
+    """
+    h, s = float(opts['hours']), float(opts['store_share'])
+    st, lk = network.stores, network.links
+    stores = [x for x in st.index if x.strip().endswith(('_ESS', '_ESS_RE'))]
+    links = [x for x in lk.index if x.strip().endswith(('_ESS_Ch', '_ESS_Disch'))]
+    if not stores and not links:
+        return
+    f_store = s / (_ESS_SHEET_STORE_SHARE * h)
+    f_link = (1 - s) / 2 / _ESS_SHEET_LINK_SHARE
+    st.loc[stores, 'capital_cost'] = st.loc[stores, 'capital_cost'] * f_store
+    lk.loc[links, 'capital_cost'] = lk.loc[links, 'capital_cost'] * f_link
+    sample_s = float(st.loc[stores, 'capital_cost'].max()) if stores else 0.0
+    sample_l = float(lk.loc[links, 'capital_cost'].max()) if links else 0.0
+    print(f"[ESS 비용] 기준 {h:g}h, 저장부 비중 {s:.0%}: 저장부 ×{f_store:.3f} → {sample_s:,.0f} 천원/MWh·년, "
+          f"충·방전 각 ×{f_link:.3f} → {sample_l:,.0f} 천원/MW·년 "
+          f"({h:g}h 시스템 1MW = {h * sample_s + 2 * sample_l:,.0f} 천원/년)")
+
+
+def _apply_pumped_hydro_structure(network, hours=PHS_MAX_HOURS, eff=PHS_EFFICIENCY):
+    """
+    양수: 입력 시트의 {R}_Pumped 값(설비용량 MW)을 ESS와 같은 구조로 변환
+      {R}_EL → {R}_Pumped_Ch → {R}_PHS(Store, e_nom = MW × hours) → {R}_Pumped_Disch → {R}_EL
+      충·방전 효율 각 eff (왕복 eff², 0.866² ≈ 0.75)
+    Store를 전력 버스에 직접 붙이면 출력 제한이 없고 효율도 적용되지 않는다.
+    """
+    pumped = [s for s in network.stores.index if s.strip().endswith('_Pumped')]
+    if not pumped:
+        return
+    if 'PHS' not in network.carriers.index:
+        network.add('Carrier', 'PHS', co2_emissions=0.0)
+    rows = []
+    for s in pumped:
+        p_mw = float(network.stores.at[s, 'e_nom'])
+        el_bus = network.stores.at[s, 'bus']
+        if p_mw <= 0:
+            network.remove('Store', s)
+            continue
+        reg = s.strip().split('_')[0]
+        phs_bus = f'{reg}_PHS'
+        e_nom = p_mw * hours
+        if phs_bus not in network.buses.index:
+            network.add('Bus', phs_bus, carrier='PHS')
+        network.stores.loc[s, ['bus', 'carrier', 'e_nom', 'e_initial', 'e_cyclic', 'standing_loss']] = \
+            [phs_bus, 'PHS', e_nom, 0.5 * e_nom, True, 0.0]
+        network.add('Link', f'{reg}_Pumped_Ch', bus0=el_bus, bus1=phs_bus, carrier='PHS', p_nom=p_mw, efficiency=eff)
+        network.add('Link', f'{reg}_Pumped_Disch', bus0=phs_bus, bus1=el_bus, carrier='PHS', p_nom=p_mw, efficiency=eff)
+        rows.append(f"{reg} {p_mw:,.0f}MW/{e_nom:,.0f}MWh")
+    print(f"[양수] {hours:g}h, 충·방전 효율 {eff}: {', '.join(rows)}")
+
 def _read_line_flex_settings(interface_path):
     """
     interface.xlsx '인터페이스_1' 시트 행 6~51에서
@@ -2291,18 +2389,18 @@ def create_network(input_data):
                         continue
                     fallback_name = f"{bus}_Fallback_Gen"
                     if fallback_name not in network.generators.index:
-                        # 열 fallback: 전력 slack과 동일한 페널티 (5,000 천원/MWh)
-                        # 배출 0인 가상 열원이므로 실제 열원보다 싸게 두면 안 됨
+                        # 열 보조공급 = 전력부문 밖의 가스 개별난방 (HP·CHP 등이 공급하지 않는 건물 열수요)
+                        # 전력부문 최적화에 영향을 주지 않도록 비용 0 (HEAT_FALLBACK_COST)
                         network.add("Generator",
                                    name=fallback_name,
                                    bus=bus,
                                    p_nom=0.0,
                                    p_nom_extendable=True,
                                    capital_cost=0.0,
-                                   marginal_cost=5000,
+                                   marginal_cost=HEAT_FALLBACK_COST,
                                    carrier='heat')
                         network.generators_t.p_max_pu[fallback_name] = pd.Series(1.0, index=network.snapshots)
-                        print(f"열 보강 발전기 추가(페널티): {fallback_name} (버스 {bus}, 5,000 천원/MWh)")
+                        print(f"열 보조공급(가스 개별난방) 추가: {fallback_name} (버스 {bus}, {HEAT_FALLBACK_COST:g} 천원/MWh)")
                     continue
                 # 전력 버스: LNG_Fallback_Gen / Slack_Gen 비활성화
                 # - 전력 시스템은 석탄/LNG/원자력/RE 등 충분한 발전원이 있으므로 보완 발전기 불필요
@@ -2465,8 +2563,8 @@ def create_network(input_data):
                                    bus=bus,
                                    p_nom=0.0,
                                    p_nom_extendable=True,
-                                   capital_cost=1000,
-                                   marginal_cost=5000,
+                                   capital_cost=0.0,
+                                   marginal_cost=HEAT_FALLBACK_COST,
                                    carrier='heat')
                         network.generators_t.p_max_pu[fallback_name] = pd.Series(1.0, index=network.snapshots)
                         added_backup += 1
@@ -2896,6 +2994,7 @@ def create_network(input_data):
                               f"기본={base_e_min_pu:.2f} (시간대별 추가 제약 없음)")
                 else:
                     print(f"저장장치 {store_name} 건너뜀: 버스 '{bus_name}'가 존재하지 않음")
+            _apply_pumped_hydro_structure(network)
 
         # 선로 추가 (있는 경우)
         if 'lines' in input_data and not input_data['lines'].empty:
@@ -3207,6 +3306,8 @@ def create_network(input_data):
         
         _split_ev_v1g_fleet(network, getattr(network, 'ev_charging_options', {}))
         _apply_sector_power_targets(network, _read_sector_power_targets(
+            os.path.abspath(os.path.join(get_base_dir(), 'interface.xlsx'))))
+        _apply_ess_cost_split(network, _read_ess_cost_split(
             os.path.abspath(os.path.join(get_base_dir(), 'interface.xlsx'))))
 
         # 최종 안전장치: EV 버스 슬랙 활성화 (1e6 원/MWh), EL 버스는 비활성화
@@ -5650,6 +5751,7 @@ def create_seasonal_analysis_charts(network, results, results_dir, current_time,
         """저장설비명에서 지역코드를 제거하고 기술 유형 반환"""
         n = sname.lower()
         if 'ess' in n or 'battery' in n: return 'ESS'
+        if 'pumped' in n: return '양수'
         if 'h2' in n or 'hydrogen' in n: return 'H2저장'
         if 'heat' in n and 'pump' not in n: return '열저장'
         parts = sname.split('_')
@@ -5940,8 +6042,8 @@ def create_seasonal_analysis_charts(network, results, results_dir, current_time,
         surplus = _total_gen - _demand_03.values   # + : 잉여,  − : 부족
 
         # 유연성 자원: V2G·ESS·히트펌프·전해조 (CHP·HVDC 제외)
-        _FLEX_INCLUDE = {'V2G', 'ESS', '히트펌프', '전해조'}
-        _FLEX_COLORS  = {'V2G': '#2196F3', 'ESS': '#4CAF50',
+        _FLEX_INCLUDE = {'V2G', 'ESS', '양수', '히트펌프', '전해조'}
+        _FLEX_COLORS  = {'V2G': '#2196F3', 'ESS': '#4CAF50', '양수': '#00897B',
                          '히트펌프': '#FF9800', '전해조': '#9C27B0'}
         flex_flows = {}   # tech → np.array  (+ = 전력흡수,  − = 전력공급)
 
@@ -6066,6 +6168,8 @@ def create_seasonal_analysis_charts(network, results, results_dir, current_time,
         STORE_TYPES = [
             {'tech': 'ESS',   'title': '전력 저장 – ESS',
              'c_soc': '#1565C0', 'c_chg': '#64B5F6', 'c_dis': '#F44336'},
+            {'tech': '양수',  'title': '전력 저장 – 양수',
+             'c_soc': '#00695C', 'c_chg': '#80CBC4', 'c_dis': '#D84315'},
             {'tech': 'V2G',   'title': '전력 저장 – V2G (차량배터리)',
              'c_soc': '#1B5E20', 'c_chg': '#81C784', 'c_dis': '#FF7043'},
             {'tech': '열저장', 'title': '열 저장',
