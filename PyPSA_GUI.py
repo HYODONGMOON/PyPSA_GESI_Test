@@ -578,7 +578,8 @@ def _read_sector_power_targets(interface_path):
 def _apply_sector_power_targets(network, targets):
     """
     히트펌프(B48)·수전해(B49) 연간 전력소비를 고정하고 같은 양을 Demand_EL에서 뺀다.
-      히트펌프: 지역 r 목표 E_r = B48 × (지역 열수요 / 전국 열수요)  → 제약 Σ_t p_HP,r = E_r
+      히트펌프: 지역 r 목표 E_r = B48 × (지역 열수요 / 히트펌프 설비가 있는 지역의 열수요 합)  → 제약 Σ_t p_HP,r = E_r
+                설비 한계를 넘는 몫은 나머지 설비 보유 지역에 같은 비중으로 다시 배분
                 Demand_EL_r(t) −= E_r × 열수요_r(t) / Σ_t 열수요_r
       수전해  : 제약 Σ_r Σ_t p_Electrolyser,r = B49 (전력 기준, 설비 배치·운전 시점은 최적화)
                 생산 수소는 연료전지 또는 지역 H2 버스의 외부 공급 {R}_H2_Offtake(sign=−1, 비용 0)로 사용
@@ -607,20 +608,37 @@ def _apply_sector_power_targets(network, targets):
             names = [x for x in loads.index[loads.bus == L.at[l, 'bus1']] if 'Demand_H' in x and 'H2' not in x]
             if names:
                 heat[l] = load[names].sum(axis=1)
-        tot = sum(float((h * w).sum()) for h in heat.values())
-        if tot <= 0:
-            print("  [히트펌프] 열수요 없음 → 미적용")
+        pmax = network.get_switchable_as_dense('Link', 'p_max_pu')
+        heat_mwh = {l: float((h * w).sum()) for l, h in heat.items()}
+        cap = {l: float('inf') if bool(L.at[l, 'p_nom_extendable'])
+               else 0.999 * float(L.at[l, 'p_nom']) * float((pmax[l] * w).sum()) for l in heat}
+        no_hp = sorted(l.split('_')[0] for l in heat if cap[l] <= 0)
+        if no_hp:
+            print(f"  [히트펌프] 설비 없는 지역 제외: {', '.join(no_hp)}")
+        heat = {l: h for l, h in heat.items() if cap[l] > 0 and heat_mwh[l] > 0}
+        if not heat:
+            print("  [히트펌프] 설비·열수요가 있는 지역 없음 → 미적용")
         else:
             target = hp_twh * 1e6 * scale
-            pmax = network.get_switchable_as_dense('Link', 'p_max_pu')
+            # 설비 있는 지역의 열수요 비중으로 배분, 설비 한계를 넘는 몫은 나머지 지역에 다시 배분
+            alloc, free, remain = {}, set(heat), target
+            while free and remain > 1e-6:
+                tot = sum(heat_mwh[l] for l in free)
+                over = {l for l in free if remain * heat_mwh[l] / tot > cap[l]}
+                if not over:
+                    alloc.update({l: remain * heat_mwh[l] / tot for l in free})
+                    remain = 0.0
+                    break
+                for l in over:
+                    alloc[l] = cap[l]
+                    remain -= cap[l]
+                    print(f"  [히트펌프] {l}: 설비 최대 {cap[l] / 1e6:,.2f} TWh로 제한, 초과분은 다른 지역에 배분")
+                free -= over
+            if remain > 1e-6:
+                print(f"  [경고] 히트펌프 설비 합계가 목표보다 작음: {remain / 1e6:,.2f} TWh 미반영")
             neg = 0
-            for l, h in heat.items():
-                h_mwh = float((h * w).sum())
-                e = target * h_mwh / tot
-                cap = float(L.at[l, 'p_nom']) * float((pmax[l] * w).sum())
-                if not bool(L.at[l, 'p_nom_extendable']) and e > cap:
-                    print(f"  [히트펌프] {l}: 목표 {e / 1e6:,.2f} TWh > 설비 최대 {cap / 1e6:,.2f} TWh → 최대로 제한")
-                    e = cap * 0.999
+            for l, e in alloc.items():
+                h, h_mwh = heat[l], heat_mwh[l]
                 network.hp_energy_target[l] = e
                 el = f"{l.split('_')[0]}_Demand_EL"
                 el = next((x for x in el_loads if x.strip() == el), None)
@@ -3986,8 +4004,15 @@ def optimize_network(network):
                           'parallel': 1, 'barrier.algorithm': 3,
                           'barrier.convergetol': _cplex_convergetol,
                           'solutiontype': 2}},
+                # algorithm 3이 primal infeasibility 정체로 'unknown' 종료될 때 재시도 (2030 사례: algorithm 1은 수렴)
+                {'name': 'barrier_alg1_retry',
+                 'opts': {'threads': num_cores, 'lpmethod': 4,
+                          'parallel': 1, 'barrier.algorithm': 1,
+                          'barrier.convergetol': _cplex_convergetol,
+                          'solutiontype': 2}},
             ]
-            print(f"[최적화 설정] CPLEX Barrier + solutiontype=2 (Crossover 생략), convergetol={_cplex_convergetol:g}, 스레드: {num_cores}개")
+            print(f"[최적화 설정] CPLEX Barrier + solutiontype=2 (Crossover 생략), convergetol={_cplex_convergetol:g}, 스레드: {num_cores}개"
+                  f" / 수렴 실패 시 barrier.algorithm=1 재시도")
         else:
             # HiGHS: IPM(내부점법)으로 대규모 LP 처리
             option_variants = [
@@ -4002,9 +4027,15 @@ def optimize_network(network):
 
         last_status = None
         last_error = None
+        tried_opts = []
         for variant in option_variants:
             vname = variant['name']
             sopts = variant['opts']
+            if active_solver == 'cplex' and getattr(network, 'mga_solver_overrides', None):
+                sopts = {**sopts, **network.mga_solver_overrides}
+            if sopts in tried_opts:
+                continue
+            tried_opts.append(sopts)
             print(f"\n[시도] {active_solver.upper()} 방법: {vname}, 옵션: {sopts}")
             try:
                 # ── 석탄 최소 발전량 제약 비활성화 ────────────────────
@@ -4095,7 +4126,7 @@ def optimize_network(network):
 
                 def _combined_extra_functionality(n, sns):
                     """DR 연간 한도 + 선로 유연 운영 + CHP CO2 통합 + DC/Fab RE 시간별 조달 + ESS PCS 용량 연동
-                    + 히트펌프·외부 수소 연간 전력소비 목표"""
+                    + 히트펌프·외부 수소 연간 전력소비 목표 (+ MGA 실행 시 network.mga_extra)"""
                     _dr_annual_hours_constraint(n, sns)
                     _line_flex_constraint(n, sns)
                     _chp_co2_constraint(n, sns)
@@ -4103,6 +4134,8 @@ def optimize_network(network):
                     _coal_cf_cap_constraint(n, sns)
                     _ess_pcs_constraint(n, sns)
                     _sector_power_target_constraint(n, sns)
+                    if getattr(n, 'mga_extra', None):
+                        n.mga_extra(n, sns)
 
                 status = network.optimize(
                     solver_name=active_solver,
@@ -8831,6 +8864,173 @@ def _run_week_uc_analysis(input_data, full_network, uc_week):
         print(f"[Week {uc_week} UC 분석] 최적화 실패")
 
 
+def _read_mga_eps(interface_path):
+    """
+    interface.xlsx '입력시트' B51 = MGA 비용 증가 허용률 (빈칸이면 MGA 미실행)
+    셀 서식이 %이면 저장값(0.01)을, 아니면 입력 숫자(1)를 퍼센트로 해석. 반환: 퍼센트 값(예: 1.0) 또는 None
+    """
+    try:
+        import openpyxl as _opxl_mga
+        if not os.path.exists(interface_path):
+            return None
+        wb = _opxl_mga.load_workbook(interface_path, read_only=True, data_only=True)
+        try:
+            if '입력시트' not in wb.sheetnames:
+                return None
+            cell = wb['입력시트']['B51']
+            raw = cell.value
+            if raw is None or str(raw).strip() == '':
+                return None
+            txt = str(raw).strip()
+            if txt.endswith('%'):
+                v = float(txt[:-1])
+            else:
+                v = float(txt)
+                if '%' in str(cell.number_format or ''):
+                    v *= 100.0
+        finally:
+            wb.close()
+        if v <= 0:
+            print(f"[MGA] B51={raw!r} → 0 이하이므로 MGA 미실행")
+            return None
+        print(f"[MGA] 입력시트 B51 = {v:g}% → 비용 최소화(B0) 후 MGA 실행")
+        return v
+    except Exception as _e_mga:
+        print(f"[MGA] B51 읽기 실패: {_e_mga} → MGA 미실행")
+        return None
+
+
+def _mga_penalty_gens(n):
+    """보조공급(열·수소 Fallback, 전력 slack·failsafe): 시스템 비용에서 제외하고 MGA에서 B0 공급량 이하로 제한"""
+    return [g for g in n.generators.index if any(k in g.lower() for k in ('fallback', 'slack', 'failsafe'))]
+
+
+def _mga_re_gens(n):
+    g = n.generators
+    return list(g.index[g.carrier.isin(['solar', 'wind']) & g.p_nom_extendable.astype(bool)])
+
+
+def _mga_summary(n):
+    pen = _mga_penalty_gens(n)
+    w_obj = n.snapshot_weightings.objective
+    w_gen = n.snapshot_weightings.generators
+    mc = n.get_switchable_as_dense('Generator', 'marginal_cost')[pen]
+    penalty = float((n.generators_t.p[pen] * mc).mul(w_obj, axis=0).sum().sum())
+    g = n.generators
+    re = _mga_re_gens(n)
+    out = {'objective': float(n.objective), 'penalty': penalty, 'C_sys': float(n.objective) - penalty,
+           'RE_new_MW': float((g.loc[re, 'p_nom_opt'] - g.loc[re, 'p_nom']).sum())}
+    for car, key in (('solar', 'PV'), ('wind', 'WT')):
+        out[f'{key}_GW'] = float(g.loc[g.carrier == car, 'p_nom_opt'].sum()) / 1e3
+    out['RE_GW'] = out['PV_GW'] + out['WT_GW']
+    out['fallback_MWh'] = {x: float(n.generators_t.p[x].mul(w_gen).sum()) for x in pen}
+    return out
+
+
+def _mga_solve(network, extra):
+    """MGA 단계 최적화: Barrier 시작점 알고리즘 1, 실패 시 수렴 기준 1e-5로 재시도"""
+    network.mga_extra = extra
+    network.mga_solver_overrides = {'barrier.algorithm': 1}
+    for tol in (None, '1e-5'):
+        if tol:
+            print(f"[MGA] 재시도: barrier.convergetol={tol}")
+            os.environ['PYPSA_CPLEX_CONVERGETOL'] = tol
+        try:
+            ok = bool(optimize_network(network))
+        finally:
+            if tol:
+                os.environ.pop('PYPSA_CPLEX_CONVERGETOL', None)
+        re = _mga_re_gens(network)
+        if ok and network.generators.loc[re, 'p_nom_opt'].notna().all() and not network.generators_t.p.empty:
+            return True
+    return False
+
+
+def run_mga_option(input_data, network_b0, eps_pct, out_dir):
+    """
+    B0(비용 최소) 결과를 기준으로 MGA 실행 (run_mga_sweep.py와 같은 절차)
+      1단계: 시스템비용 ≤ (1+ε)·C_B0, 보조공급 ≤ B0 공급량 → Σ PV·WT p_nom 최소화 → K*
+      2단계: Σ PV·WT 신규 ≤ K*(1+1e-4) → 원래 비용 최소화 → 결과 저장
+    시스템비용 = 목적함수 − 보조공급(Fallback·slack) 페널티
+    """
+    import json as _json_mga
+    import xarray as _xr_mga
+    b0 = _mga_summary(network_b0)
+    C_B0, fb = b0['C_sys'], b0['fallback_MWh']
+    cap = C_B0 * (1 + eps_pct / 100.0)
+    print(f"\n{'=' * 80}\n[MGA] ε={eps_pct:g}%: C_B0={C_B0 / 1e9:.4f}조 → 비용 상한 {cap / 1e9:.4f}조, "
+          f"B0 PV·WT 신규 {b0['RE_new_MW'] / 1e3:.2f} GW\n{'=' * 80}")
+
+    def _common(n, sns):
+        m = n.model
+        w = _xr_mga.DataArray(n.snapshot_weightings.generators.loc[sns].values, coords={'snapshot': sns}, dims=['snapshot'])
+        for g, e in fb.items():
+            if g in n.generators.index:
+                p = m.variables['Generator-p'].sel(Generator=g, snapshot=sns)
+                m.add_constraints((p * w).sum() <= e * (1 + 1e-6) + 1.0, name=f'MGA-fallback-cap-{g}')
+
+    def _re_new(n):
+        return n.model.variables['Generator-p_nom'].sel({'Generator-ext': _mga_re_gens(n)}).sum()
+
+    def stage1(n, sns):
+        m = n.model
+        obj = m.objective
+        obj = obj.expression if hasattr(obj, 'expression') else obj
+        pen = [g for g in _mga_penalty_gens(n) if g in n.generators.index]
+        wo = n.snapshot_weightings.objective.loc[sns]
+        mc = n.get_switchable_as_dense('Generator', 'marginal_cost', snapshots=sns)[pen].mul(wo, axis=0)
+        coef = _xr_mga.DataArray(mc.values, coords={'snapshot': sns, 'Generator': pen}, dims=['snapshot', 'Generator'])
+        ce = obj - (m.variables['Generator-p'].sel(Generator=pen, snapshot=sns) * coef).sum()
+        m.add_constraints(ce * 1e-6 <= cap * 1e-6, name='MGA-budget')
+        _common(n, sns)
+        m.add_objective(_re_new(n), overwrite=True)
+        print(f"  [MGA 1단계] 비용 상한 {cap / 1e9:.4f}조, 목적함수 → Σ PV·WT p_nom")
+
+    print("\n[MGA 1단계] 네트워크 생성...")
+    n1 = create_network(input_data)
+    if not _mga_solve(n1, stage1):
+        print("[MGA] 1단계 실패 → MGA 결과 없음")
+        return None
+    s1 = _mga_summary(n1)
+    K = s1['RE_new_MW']
+    print(f"[MGA 1단계] K* = {K / 1e3:.2f} GW (B0 {b0['RE_new_MW'] / 1e3:.2f} GW)")
+    del n1
+
+    def stage2(n, sns):
+        _common(n, sns)
+        existing = float(n.generators.loc[_mga_re_gens(n), 'p_nom'].sum())
+        n.model.add_constraints(_re_new(n) <= existing + K * (1 + 1e-4), name='MGA-capacity')
+        print(f"  [MGA 2단계] PV·WT 신규 ≤ {K * (1 + 1e-4) / 1e3:.3f} GW, 목적함수 = 원래 비용")
+
+    print("\n[MGA 2단계] 네트워크 생성...")
+    n2 = create_network(input_data)
+    if not _mga_solve(n2, stage2):
+        print("[MGA] 2단계 실패 → MGA 결과 없음")
+        return None
+    n2.mga_extra = None
+    s2 = _mga_summary(n2)
+    print(f"[MGA] 완료: 비용 {s2['C_sys'] / 1e9:.4f}조 (+{100 * (s2['C_sys'] / C_B0 - 1):.3f}%), "
+          f"PV {s2['PV_GW']:.1f} / WT {s2['WT_GW']:.1f} GW, 재생 총설비 {s2['RE_GW']:.1f} GW "
+          f"(B0 대비 {s2['RE_GW'] - b0['RE_GW']:+.1f} GW)")
+    save_results(n2, subdir=out_dir)
+    rows = []
+    for case, s in (('B0', b0), (f'MGA-{eps_pct:g}', s2)):
+        rows.append({'case': case, 'eps_pct': None if case == 'B0' else eps_pct,
+                     'cost_cap_천원': None if case == 'B0' else cap,
+                     'C_sys_조원': s['C_sys'] / 1e9, 'objective_조원': s['objective'] / 1e9,
+                     'penalty_조원': s['penalty'] / 1e9,
+                     'cost_increase_%': 100 * (s['C_sys'] / C_B0 - 1),
+                     'stage1_K_GW': None if case == 'B0' else K / 1e3,
+                     'RE_new_GW': s['RE_new_MW'] / 1e3, 'PV_GW': s['PV_GW'], 'WT_GW': s['WT_GW'], 'RE_GW': s['RE_GW']})
+    pd.DataFrame(rows).to_csv(os.path.join(out_dir, 'mga_summary.csv'), index=False, encoding='utf-8-sig')
+    with open(os.path.join(out_dir, 'mga_reference.json'), 'w', encoding='utf-8') as f:
+        _json_mga.dump({'eps_pct': eps_pct, 'C_B0': C_B0, 'cost_cap': cap, 'K_MW': K,
+                        'B0': {k: v for k, v in b0.items() if k != 'fallback_MWh'},
+                        'fallback_cap_MWh': fb}, f, ensure_ascii=False, indent=1)
+    print(f"[MGA] 결과 저장: {out_dir} (mga_summary.csv 포함)")
+    return n2
+
+
 def main():
     # ── 분석 모드 선택 프롬프트 ──────────────────────────────────────────────
     # [임시 비활성화] 입력 없이 바로 전체 기간(all) 모드로 실행
@@ -8895,11 +9095,18 @@ def main():
     print("\n네트워크 생성 시작...")
     network = create_network(input_data)
 
+    mga_eps = _read_mga_eps(os.path.abspath(os.path.join(get_base_dir(), 'interface.xlsx')))
+
     print("최적화 시작...")
     ok = optimize_network(network)
     if ok:
         print("결과 저장 시작...")
-        save_results(network)
+        if mga_eps is None:
+            save_results(network)
+        else:
+            _ts = datetime.now().strftime('%Y%m%d_%H%M%S')
+            save_results(network, subdir=f'results/{_ts}_B0')
+            run_mga_option(input_data, network, mga_eps, f'results/{_ts}_MGA-{mga_eps:g}')
         print("전체 기간 분석 완료!")
     else:
         print("전체 기간 최적화 실패!")

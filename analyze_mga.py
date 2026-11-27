@@ -78,6 +78,10 @@ def analyze(n, case):
     out['HP_heat_TWh'] = -lsum(p1, 'HP')
     out['electrolyser_elec_TWh'] = lsum(p0, 'Electrolyser')
     out['fuelcell_power_TWh'] = -lsum(p1, 'Fuelcell')
+    out['H2_prod_TWh'] = -lsum(p1, 'Electrolyser')
+    out['H2_fuelcell_TWh'] = lsum(p0, 'Fuelcell')
+    out['H2_offtake_TWh'] = float(P[[x for x in g.index if x.endswith('_H2_Offtake')]].sum())
+    out['H2_fuelcell_share_%'] = 100 * out['H2_fuelcell_TWh'] / out['H2_prod_TWh'] if out['H2_prod_TWh'] > 0 else float('nan')
     out['EV_charge_TWh'] = lsum(p0, 'EV_Charger', 'EV_Charger_V1G')
     out['V1G_charge_TWh'] = lsum(p0, 'EV_Charger_V1G')
     out['V2G_TWh'] = -lsum(p1, 'EV_V2G')
@@ -149,9 +153,14 @@ def analyze(n, case):
             row[f'{tech}_GW'] = g.at[nm, 'p_nom_opt'] / 1e3
             row[f'{tech}_exist_GW'] = g.at[nm, 'p_nom'] / 1e3
             row[f'{tech}_pot_%'] = row[f'{tech}_GW'] / TECH_POTENTIAL_GW[tech][r] * 100
+            pmax = float(g.at[nm, 'p_nom_max'])
+            row[f'{tech}_max_GW'] = pmax / 1e3 if pmax < 1e12 else float('nan')
         hp = f'{r}_HP'
         row['HP_elec_TWh'] = float(p0.get(hp, 0.0))
         row['CHP_heat_TWh'] = float(-p2.get(f'{r}_CHP', 0.0))
+        row['electrolyser_GW'] = float(L.at[f'{r}_Electrolyser', 'p_nom_opt']) / 1e3 if f'{r}_Electrolyser' in L.index else 0.0
+        row['electrolyser_TWh'] = float(p0.get(f'{r}_Electrolyser', 0.0))
+        row['heat_fallback_TWh'] = float(P.get(f'{r}_H_Fallback_Gen', 0.0))
         reg.append(row)
 
     # 송전 혼잡
