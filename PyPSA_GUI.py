@@ -38,7 +38,7 @@ if _IS_FROZEN:
     except Exception as _e_log:
         pass  # 로그 파일 오픈 실패 시 무시하고 계속
 
-# ── 일반 Python 실행 시: stdout/stderr를 UTF-8 + errors='replace'로 재설정 ──
+# ── 일반 Python 실행 시: stdout/stderr를 UTF-8 + erro                                                                           rs='replace'로 재설정 ──
 # Windows 기본 인코딩(cp949)은 ⚠ 등 유니코드 문자 출력 시 UnicodeEncodeError 발생
 # errors='replace' 로 출력 불가 문자를 '?'로 대체하여 크래시 방지
 if not _IS_FROZEN:
@@ -331,6 +331,7 @@ def _apply_ev_fixed_charging_bounds(network, pattern, smart_share=0.0, headroom=
     L = network.links
     chargers = [l for l in L.index if 'ev' in l.lower() and 'charg' in l.lower()]
     done = 0
+    network.ev_fixed_charge_peak = {}
     for l in chargers:
         bus = L.at[l, 'bus1']
         names = network.loads.index[network.loads.bus == bus]
@@ -341,6 +342,7 @@ def _apply_ev_fixed_charging_bounds(network, pattern, smart_share=0.0, headroom=
         eff = float(L.at[l, 'efficiency'] or 1.0)
         daily_mwh = (load[names].sum(axis=1) * w).groupby(days).transform('sum')
         target = (daily_mwh / eff * f_share).fillna(0.0)
+        network.ev_fixed_charge_peak[l] = min(float(target.max()), p_nom)
         if target.max() > p_nom:
             print(f"  [EV 고정충전] {l}: 필요 최대 충전 {target.max():,.0f} MW > 충전기 {p_nom:,.0f} MW → 충전기 용량으로 제한")
         network.links_t.p_min_pu[l] = (fixed_share * target / p_nom).clip(upper=1.0)
@@ -354,9 +356,13 @@ def _split_ev_v1g_fleet(network, opts):
     """
     V1G 차량군 분리(B38='Y', C38=s>0). 지역 EV 버스마다 s 몫을 별도 버스로 옮긴다.
       V1G 버스  {R}_V1G_EV            : 주행수요 s×EV 수요(t), 배터리 s×EV_DSM, V2G 링크
-      V1G 충전기 {R}_EV_Charger_V1G   : p_nom = s×충전기, p_max_pu = A(t)
+      V1G 충전기 {R}_EV_Charger_V1G   : p_nom = s×(전량 고정패턴 충전 시 충전 피크), p_max_pu = A(t)
+        충전기 정격은 실제 충전 피크보다 훨씬 커서, s×정격이면 V1G가 차량군 전체 피크만큼 충전할 수 있음
         A(t) = A_max − (A_max − A_mean)·(x(t) − x_min)/(x_mean − x_min),  x = EV 주행수요(t)  [PyPSA-Eur]
       V1G 배터리 {R}_EV_DSM_V1G       : 매일 출발 시각 e_min_pu = 출발 잔량, 그 외 기존 e_min_pu
+      V2G(B39='Y')                     : 방전 링크를 V1G 버스로 옮기고 p_max_pu = A(t),
+        양방향 충전기의 충전 방향 {R}_EV_Charger_V2G (EL→V1G, p_nom = V2G p_nom, p_max_pu = A(t)) 추가.
+        V2G 방전분을 다시 채울 충전 용량이 V1G 충전기(주행 충전만으로 포화)와 별도로 있어야 함
       기존 EV 버스(고정패턴 1−s)       : 수요·배터리·충전기 용량 × (1−s), 충전량은 고정패턴 그대로
     """
     s = float(opts.get('smart_share', 0.0))
@@ -416,9 +422,12 @@ def _split_ev_v1g_fleet(network, opts):
 
         cr = L.loc[l]
         vname = f"{l}_V1G"
-        network.add("Link", vname, bus0=cr.bus0, bus1=vbus, carrier=cr.carrier, p_nom=s * p_nom,
-                    p_nom_extendable=bool(cr.p_nom_extendable), p_nom_min=s * cr.p_nom_min,
-                    p_nom_max=s * cr.p_nom_max, efficiency=cr.efficiency, capital_cost=cr.capital_cost,
+        peak = getattr(network, 'ev_fixed_charge_peak', {}).get(l)
+        k = min(peak / p_nom, 1.0) if peak else 1.0
+        v_nom = s * p_nom * k
+        network.add("Link", vname, bus0=cr.bus0, bus1=vbus, carrier=cr.carrier, p_nom=v_nom,
+                    p_nom_extendable=bool(cr.p_nom_extendable), p_nom_min=s * cr.p_nom_min * k,
+                    p_nom_max=s * cr.p_nom_max * k, efficiency=cr.efficiency, capital_cost=cr.capital_cost,
                     marginal_cost=cr.marginal_cost)
         network.links_t.p_max_pu[vname] = avail
         for attr in ('p_nom', 'p_nom_min', 'p_nom_max'):
@@ -428,15 +437,28 @@ def _split_ev_v1g_fleet(network, opts):
                 tab[l] = (tab[l] / (1.0 - s)).clip(upper=1.0) if s < 1.0 else 0.0
 
         v2g = [x for x in L.index if 'v2g' in x.lower() and L.at[x, 'bus0'] == bus]
+        v2g_in = 0.0
         for x in v2g:
             network.links.at[x, 'bus0'] = vbus
+            if not opts.get('v2g'):
+                continue
+            xr = network.links.loc[x]
+            network.links_t.p_max_pu[x] = avail
+            cname = f"{reg}_EV_Charger_V2G" if len(v2g) == 1 else f"{x}_Charger"
+            network.add("Link", cname, bus0=xr.bus1, bus1=vbus, carrier=cr.carrier, p_nom=xr.p_nom,
+                        p_nom_extendable=bool(xr.p_nom_extendable), p_nom_min=xr.p_nom_min,
+                        p_nom_max=xr.p_nom_max, efficiency=cr.efficiency, capital_cost=0.0, marginal_cost=0.0)
+            network.links_t.p_max_pu[cname] = avail
+            v2g_in += float(xr.p_nom)
 
         eff = float(cr.efficiency or 1.0)
         need = (s * drive * w).groupby(pd.DatetimeIndex(sns).normalize()).sum() / eff
-        cap = (s * p_nom * avail * w).groupby(pd.DatetimeIndex(sns).normalize()).sum()
+        cap = (v_nom * avail * w).groupby(pd.DatetimeIndex(sns).normalize()).sum()
         short = int((need > cap).sum())
-        print(f"  [V1G] {reg}: 충전기 {s * p_nom:,.0f} MW (가용률 {avail.min():.2f}~{avail.max():.2f}), "
+        print(f"  [V1G] {reg}: 충전기 {v_nom:,.0f} MW = {s:.0%} × 충전 피크 {p_nom * k:,.0f} MW "
+              f"(정격 {p_nom:,.0f} MW, 가용률 {avail.min():.2f}~{avail.max():.2f}), "
               f"배터리 {e_v:,.0f} MWh, 일 주행 {need.mean():,.0f} MWh, V2G {len(v2g)}개 이동"
+              + (f" (양방향 충전기 충전 {v2g_in:,.0f} MW 추가, V2G 가용률 = A(t))" if v2g_in else "")
               + (f" / [경고] 일 충전가능량 < 필요량 {short}일" if short else ""))
 
 _COAL_PLANT_KEYWORDS = ['당진', '영흥', '하동', '삼척', '태안', '보령', '삼천포', '호남', '동해',
@@ -575,6 +597,128 @@ def _read_sector_power_targets(interface_path):
         print(f"[부문결합 전력] B48/B49 읽기 실패: {_e_spt} → 미적용")
     return out
 
+def _read_ely_min_flh(interface_path):
+    """
+    interface.xlsx '입력시트' B59 = 수전해 연간 최소 전부하 가동시간 (h, 빈칸이면 미적용)
+    지역별 수전해: 연간 전력소비 ≥ FLH × 설비용량 (제약은 _sector_power_target_constraint)
+    """
+    try:
+        import openpyxl as _opxl_flh
+        if not os.path.exists(interface_path):
+            return None
+        wb = _opxl_flh.load_workbook(interface_path, read_only=True, data_only=True)
+        try:
+            if '입력시트' not in wb.sheetnames:
+                return None
+            raw = wb['입력시트']['B59'].value
+        finally:
+            wb.close()
+        if raw is None or str(raw).strip() == '':
+            print("[수전해 최소 가동시간] B59 비어 있음 → 미적용")
+            return None
+        v = float(str(raw).strip())
+        if not 0 < v <= 8784:
+            print(f"[수전해 최소 가동시간] B59={v} 범위 밖(0~8784) → 미적용")
+            return None
+        print(f"[수전해 최소 가동시간] B59 = {v:,.0f} h/년")
+        return v
+    except Exception as _e_flh:
+        print(f"[수전해 최소 가동시간] B59 읽기 실패: {_e_flh} → 미적용")
+        return None
+
+def _apply_ely_min_flh(network, flh):
+    """분석 기간이 1년보다 짧으면 FLH를 기간 비율로 줄여 network.ely_min_flh에 저장"""
+    network.ely_min_flh = None
+    if not flh:
+        return
+    hours = float(network.snapshot_weightings['generators'].sum())
+    network.ely_min_flh = flh * min(1.0, hours / 8760.0)
+    if hours < 8760:
+        print(f"  [수전해 최소 가동시간] 기간 {hours:,.0f}h → {network.ely_min_flh:,.0f} h 적용")
+
+def _read_h2_general_share(interface_path):
+    """
+    interface.xlsx '입력시트' D59 = 수전해 생산 수소 중 일반 수소수요 비중 (0.3 또는 30 → 30%, 빈칸이면 미적용)
+    나머지 (1 − 비중)는 연료전지가 쓸 수 있는 최대 수소량
+    """
+    try:
+        import openpyxl as _opxl_h2s
+        if not os.path.exists(interface_path):
+            return None
+        wb = _opxl_h2s.load_workbook(interface_path, read_only=True, data_only=True)
+        try:
+            if '입력시트' not in wb.sheetnames:
+                return None
+            raw = wb['입력시트']['D59'].value
+        finally:
+            wb.close()
+        if raw is None or str(raw).strip() == '':
+            print("[일반 수소수요] D59 비어 있음 → 미적용")
+            return None
+        v = float(str(raw).strip())
+        v = v / 100 if v > 1 else v
+        if not 0 <= v <= 1:
+            print(f"[일반 수소수요] D59={raw} 범위 밖(0~1) → 미적용")
+            return None
+        print(f"[일반 수소수요] D59 = {v:.1%} (연료전지 최대 {1 - v:.1%})")
+        return v
+    except Exception as _e_h2s:
+        print(f"[일반 수소수요] D59 읽기 실패: {_e_h2s} → 미적용")
+        return None
+
+def _apply_h2_general_demand(network, share):
+    """지역별 {R}_H2_General: 매시간 일정한 수소 소비(p_min_pu = p_max_pu = 1), 연간량 = 비중 × 해당 지역 수전해 생산량"""
+    network.h2_general_share = share
+    if share is None:
+        return
+    ely = [l for l in network.links.index if l.strip().split('_', 1)[-1] == 'Electrolyser']
+    added = 0
+    for l in ely:
+        bus = network.links.at[l, 'bus1']
+        name = f"{l.strip().split('_', 1)[0]}_H2_General"
+        if name in network.generators.index:
+            continue
+        network.add('Generator', name, bus=bus, carrier='hydrogen', sign=-1.0, p_nom=0.0,
+                    p_nom_extendable=True, p_min_pu=1.0, p_max_pu=1.0, marginal_cost=0.0, capital_cost=0.0)
+        added += 1
+    print(f"  [일반 수소수요] {added}개 지역 일정 소비 수요 추가 (지역별 수전해 생산량 비례)")
+
+def _read_operating_reserve(interface_path):
+    """
+    interface.xlsx '입력시트' 운영예비력 (PyPSA-Eur operational_reserve / GenX 방식, ESS·양수만 제공)
+      B60 = 부하 비례 계수 ε_load, B61 = 재생e 가용출력 비례 계수 ε_vres (0.02 또는 2 → 2%),
+      B62 = 상정고장 예비력 (MW). 셋 다 비어 있거나 0이면 미적용
+    """
+    try:
+        import openpyxl as _opxl_rsv
+        if not os.path.exists(interface_path):
+            return None
+        wb = _opxl_rsv.load_workbook(interface_path, read_only=True, data_only=True)
+        try:
+            if '입력시트' not in wb.sheetnames:
+                return None
+            ws = wb['입력시트']
+            raw = [ws[c].value for c in ('B60', 'B61', 'B62')]
+        finally:
+            wb.close()
+
+        def _num(v):
+            try:
+                return max(0.0, float(str(v).strip())) if v is not None and str(v).strip() != '' else 0.0
+            except ValueError:
+                return 0.0
+        e_load, e_vres, cont = (_num(v) for v in raw)
+        e_load = e_load / 100 if e_load > 1 else e_load
+        e_vres = e_vres / 100 if e_vres > 1 else e_vres
+        if not (e_load or e_vres or cont):
+            print("[운영예비력] B60~B62 비어 있음 → 미적용")
+            return None
+        print(f"[운영예비력] ε_load {e_load:.1%}, ε_vres {e_vres:.1%}, 상정고장 {cont:,.0f} MW (ESS·양수 제공)")
+        return {'epsilon_load': e_load, 'epsilon_vres': e_vres, 'contingency': cont}
+    except Exception as _e_rsv:
+        print(f"[운영예비력] B60~B62 읽기 실패: {_e_rsv} → 미적용")
+        return None
+
 def _apply_sector_power_targets(network, targets):
     """
     히트펌프(B48)·수전해(B49) 연간 전력소비를 고정하고 같은 양을 Demand_EL에서 뺀다.
@@ -709,17 +853,43 @@ PHS_MAX_HOURS = 6.0
 PHS_EFFICIENCY = 0.866
 HEAT_FALLBACK_COST = 0.0
 
-# 지역 시트 ESS 설비비용 식의 고정 비중: 저장부 ×0.6, ESS_Ch·ESS_Disch 각 ×0.2 ('★Unit Cost Projection' ESS(4Hr) 원/kW 기준)
+# 시스템 비용을 '★Unit Cost Projection'에서 읽지 못할 때 쓰는 지역 시트 ESS 식의 비중 (저장부 ×0.6, ESS_Ch·ESS_Disch 각 ×0.2)
 _ESS_SHEET_STORE_SHARE = 0.6
 _ESS_SHEET_LINK_SHARE = 0.2
+
+
+def _read_ess_system_cost(wb):
+    """
+    '★Unit Cost Projection'에서 ESS 시스템 연간 비용 (천원/MW·년, 지역 시트 ESS 식과 같은 계산)
+      X = C(ESS 2025)/1000 × CAPEX 배수 + D(ESS 2025)/1000 × FOM 배수   (배수: G39:Q54, 연도 G38)
+      store_full = (1 + 입력시트 B36) × X × Q(ESS),  link_full[이름] = (1 + B36) × X × Q(ESS_Ch / ESS_Disch)
+    """
+    name = '★Unit Cost Projection'
+    if name not in wb.sheetnames or '입력시트' not in wb.sheetnames:
+        return None
+    rows = {i: r for i, r in enumerate(wb[name].iter_rows(min_row=1, max_row=80, max_col=17, values_only=True), 1)}
+    col = lambda r, c: rows.get(r, ())[c - 1] if len(rows.get(r, ())) >= c else None
+    base = next((r for r in range(6, 35) if str(col(r, 2) or '').strip().startswith('ESS')), None)
+    year = col(38, 7)
+    mult = next((r for r in range(39, 55) if str(col(r, 7) or '').strip() == 'ESS'), None)
+    q = {str(col(r, 7)).strip(): col(r, 17) for r in range(59, 75) if col(r, 7) is not None}
+    if base is None or mult is None or year is None or 'ESS' not in q:
+        return None
+    ci = next(c for c in range(8, 13) if col(38, c) == year)
+    fi = next(c for c in range(13, 18) if col(38, c) == year)
+    adder = float(wb['입력시트']['B36'].value or 0.0)
+    x = float(col(base, 3)) / 1000 * float(col(mult, ci)) + float(col(base, 4)) / 1000 * float(col(mult, fi))
+    links = {k: (1 + adder) * x * float(q[k]) for k in ('ESS_Ch', 'ESS_Disch') if q.get(k) is not None}
+    return {'year': year, 'store_full': (1 + adder) * x * float(q['ESS']), 'link_full': links}
 
 
 def _read_ess_cost_split(interface_path):
     """
     interface.xlsx '입력시트' ESS 비용 구성 (빈칸이면 기본값)
       B57 = 기준 시스템 저장시간 h (ESS(4Hr) → 4),  B58 = 저장부 비용 비중 (0~1, 기본 0.6)
+    '★Unit Cost Projection'의 ESS 시스템 비용도 함께 읽는다 (지역 시트 ESS 식의 비중과 무관하게 적용).
     """
-    out = {'hours': 4.0, 'store_share': _ESS_SHEET_STORE_SHARE}
+    out = {'hours': 4.0, 'store_share': _ESS_SHEET_STORE_SHARE, 'system': None}
     try:
         import openpyxl as _opxl_ess
         if not os.path.exists(interface_path):
@@ -742,6 +912,10 @@ def _read_ess_cost_split(interface_path):
                     print(f"[ESS 비용] {addr}={v} 범위 밖 → 기본값 {out[key]}")
                     continue
                 out[key] = v
+            try:
+                out['system'] = _read_ess_system_cost(wb)
+            except Exception as _e_sys:
+                print(f"[ESS 비용] '★Unit Cost Projection' ESS 비용 읽기 실패: {_e_sys} → 지역 시트 값 기준")
         finally:
             wb.close()
     except Exception as _e_ess:
@@ -751,9 +925,10 @@ def _read_ess_cost_split(interface_path):
 
 def _apply_ess_cost_split(network, opts):
     """
-    지역 시트의 ESS 비용은 시스템 kW당 비용 C를 저장부 0.6·C (MWh당으로 사용), 충·방전 각 0.2·C (MW당)로 나눈다.
-    저장부는 MWh당이어야 하므로 기준 저장시간 h로 나누고, 비중은 B58(저장부 s, 충·방전 각 (1−s)/2)로 다시 나눈다.
-      저장부 = 시트값 / 0.6 × s / h,   ESS_Ch·ESS_Disch = 시트값 / 0.2 × (1 − s) / 2
+    ESS 시스템 연간 비용 F (천원/MW·년, 기준 저장시간 h 시스템 1 MW)를 B58 비중 s로 나눈다.
+      저장부 = F_ESS × s / h (MWh당),   ESS_Ch·ESS_Disch = F_Ch·F_Disch × (1 − s) / 2 (MW당)
+    F는 '★Unit Cost Projection'에서 직접 계산해 지역 시트 ESS 식의 비중(×0.6, ×0.2 유무)과 무관하다.
+    읽지 못하면 지역 시트 값이 저장부 ×0.6, 충·방전 ×0.2 식이라고 보고 비율로 보정한다.
     """
     h, s = float(opts['hours']), float(opts['store_share'])
     st, lk = network.stores, network.links
@@ -761,15 +936,26 @@ def _apply_ess_cost_split(network, opts):
     links = [x for x in lk.index if x.strip().endswith(('_ESS_Ch', '_ESS_Disch'))]
     if not stores and not links:
         return
-    f_store = s / (_ESS_SHEET_STORE_SHARE * h)
-    f_link = (1 - s) / 2 / _ESS_SHEET_LINK_SHARE
-    st.loc[stores, 'capital_cost'] = st.loc[stores, 'capital_cost'] * f_store
-    lk.loc[links, 'capital_cost'] = lk.loc[links, 'capital_cost'] * f_link
+    sysc = opts.get('system')
+    if sysc:
+        before_s = float(st.loc[stores, 'capital_cost'].max()) if stores else 0.0
+        before_l = float(lk.loc[links, 'capital_cost'].max()) if links else 0.0
+        st.loc[stores, 'capital_cost'] = sysc['store_full'] * s / h
+        for x in links:
+            kind = 'ESS_Ch' if x.strip().endswith('_Ch') else 'ESS_Disch'
+            lk.at[x, 'capital_cost'] = sysc['link_full'].get(kind, sysc['store_full']) * (1 - s) / 2
+        how = (f"'★Unit Cost Projection' {sysc['year']}년 시스템 비용 {sysc['store_full']:,.0f} 천원/MW·년 기준 "
+               f"(지역 시트 값 저장부 {before_s:,.0f}, 충·방전 {before_l:,.0f} 대체)")
+    else:
+        f_store = s / (_ESS_SHEET_STORE_SHARE * h)
+        f_link = (1 - s) / 2 / _ESS_SHEET_LINK_SHARE
+        st.loc[stores, 'capital_cost'] = st.loc[stores, 'capital_cost'] * f_store
+        lk.loc[links, 'capital_cost'] = lk.loc[links, 'capital_cost'] * f_link
+        how = f"지역 시트 값 보정 (저장부 ×{f_store:.3f}, 충·방전 ×{f_link:.3f})"
     sample_s = float(st.loc[stores, 'capital_cost'].max()) if stores else 0.0
     sample_l = float(lk.loc[links, 'capital_cost'].max()) if links else 0.0
-    print(f"[ESS 비용] 기준 {h:g}h, 저장부 비중 {s:.0%}: 저장부 ×{f_store:.3f} → {sample_s:,.0f} 천원/MWh·년, "
-          f"충·방전 각 ×{f_link:.3f} → {sample_l:,.0f} 천원/MW·년 "
-          f"({h:g}h 시스템 1MW = {h * sample_s + 2 * sample_l:,.0f} 천원/년)")
+    print(f"[ESS 비용] 기준 {h:g}h, 저장부 비중 {s:.0%}: 저장부 {sample_s:,.0f} 천원/MWh·년, "
+          f"충·방전 각 {sample_l:,.0f} 천원/MW·년 ({h:g}h 시스템 1MW = {h * sample_s + 2 * sample_l:,.0f} 천원/년) — {how}")
 
 
 def _apply_pumped_hydro_structure(network, hours=PHS_MAX_HOURS, eff=PHS_EFFICIENCY):
@@ -3309,6 +3495,12 @@ def create_network(input_data):
             os.path.abspath(os.path.join(get_base_dir(), 'interface.xlsx'))))
         _apply_ess_cost_split(network, _read_ess_cost_split(
             os.path.abspath(os.path.join(get_base_dir(), 'interface.xlsx'))))
+        _apply_ely_min_flh(network, _read_ely_min_flh(
+            os.path.abspath(os.path.join(get_base_dir(), 'interface.xlsx'))))
+        network.operating_reserve = _read_operating_reserve(
+            os.path.abspath(os.path.join(get_base_dir(), 'interface.xlsx')))
+        _apply_h2_general_demand(network, _read_h2_general_share(
+            os.path.abspath(os.path.join(get_base_dir(), 'interface.xlsx'))))
 
         # 최종 안전장치: EV 버스 슬랙 활성화 (1e6 원/MWh), EL 버스는 비활성화
         # - EV 버스: 1e6 원/MWh (EV 수요가 EV 버스에 있으므로 필수)
@@ -3635,8 +3827,72 @@ def optimize_network(network):
             if added:
                 print(f"  [ESS PCS] {added}개 지역: 충전 링크 용량 = 방전 링크 용량")
 
+        def _operating_reserve_constraint(n, sns):
+            """
+            매 시간 Σ 상향예비력(ESS·양수) ≥ ε_load × 전력부하 + ε_vres × 태양광·풍력 가용출력 + 상정고장.
+            저장장치 예비력 r ≤ η × (방전 용량 − 방전) + 충전, r ≤ η × 저장량 (1시간 지속)
+            """
+            cfg = getattr(n, 'operating_reserve', None)
+            if not cfg:
+                return
+            import xarray as _xr
+            m = n.model
+            P = m.variables['Link-p_nom'] if 'Link-p_nom' in m.variables else None
+            pdim = P.dims[0] if P is not None else None
+            ext = set(P.coords[pdim].values) if P is not None else set()
+            units = []
+            for dis in n.links.index:
+                if not (dis.strip().endswith('_ESS_Disch') or dis.strip().endswith('_Pumped_Disch')):
+                    continue
+                ch = dis.strip()[:-len('_Disch')] + '_Ch'
+                stores = n.stores.index[n.stores.bus == n.links.at[dis, 'bus0']]
+                if ch in n.links.index and len(stores) and str(n.links.at[dis, 'bus1']).endswith('_EL'):
+                    units.append((dis, ch, stores[0]))
+            if not units:
+                print("  [운영예비력] ESS·양수 설비 없음 → 미적용")
+                return
+            dis_l = [u[0] for u in units]
+            r = m.add_variables(lower=0, coords=[sns, pd.Index(dis_l, name='Link')], name='Link-r_up')
+            p = m.variables['Link-p']
+            e = m.variables['Store-e']
+            eta = _xr.DataArray(n.links.loc[dis_l, 'efficiency'].astype(float).values, coords={'Link': dis_l}, dims=['Link'])
+            p_ch = p.sel(Link=[u[1] for u in units], snapshot=sns).assign_coords(Link=dis_l)
+            soc = e.sel(Store=[u[2] for u in units], snapshot=sns).assign_coords(Store=dis_l).rename({'Store': 'Link'})
+            headroom = r + eta * p.sel(Link=dis_l, snapshot=sns) - p_ch
+            ext_d = [d for d in dis_l if d in ext]
+            fix_d = [d for d in dis_l if d not in ext]
+            if ext_d:
+                cap = P.sel({pdim: ext_d})
+                if pdim != 'Link':
+                    cap = cap.rename({pdim: 'Link'})
+                m.add_constraints(headroom.sel(Link=ext_d) - eta.sel(Link=ext_d) * cap <= 0, name='Reserve-headroom-ext')
+            if fix_d:
+                cap_f = _xr.DataArray(n.links.loc[fix_d, 'p_nom'].astype(float).values, coords={'Link': fix_d}, dims=['Link'])
+                m.add_constraints(headroom.sel(Link=fix_d) <= eta.sel(Link=fix_d) * cap_f, name='Reserve-headroom-fix')
+            m.add_constraints(r - eta * soc <= 0, name='Reserve-energy')
+
+            el_loads = n.loads.index[n.loads.bus.astype(str).str.split('_').str[-1].isin(['EL', 'EV', 'RE'])]
+            demand = n.get_switchable_as_dense('Load', 'p_set').loc[sns, el_loads].sum(axis=1)
+            vres = n.generators.index[n.generators.carrier.isin(['solar', 'wind'])]
+            pmax = n.get_switchable_as_dense('Generator', 'p_max_pu').loc[sns, vres]
+            Pg = m.variables['Generator-p_nom'] if 'Generator-p_nom' in m.variables else None
+            gdim = Pg.dims[0] if Pg is not None else None
+            ext_g = [g for g in vres if Pg is not None and g in set(Pg.coords[gdim].values)]
+            fix_g = [g for g in vres if g not in ext_g]
+            potential = (pmax[fix_g] * n.generators.loc[fix_g, 'p_nom']).sum(axis=1)
+            rhs = (cfg['epsilon_load'] * demand + cfg['epsilon_vres'] * potential + cfg['contingency'])
+            lhs = r.sum('Link')
+            if ext_g and cfg['epsilon_vres']:
+                cf = _xr.DataArray(pmax[ext_g].values, coords={'snapshot': sns, gdim: ext_g}, dims=['snapshot', gdim])
+                lhs = lhs - (cfg['epsilon_vres'] * cf * Pg.sel({gdim: ext_g})).sum(gdim)
+            m.add_constraints(lhs >= _xr.DataArray(rhs.values, coords={'snapshot': sns}, dims=['snapshot']),
+                              name='Operating-reserve')
+            print(f"  [운영예비력] ESS·양수 {len(units)}기, 요구량(기존 재생e 기준) 평균 {rhs.mean():,.0f} MW / "
+                  f"최대 {rhs.max():,.0f} MW + 확장 재생e {cfg['epsilon_vres']:.1%}")
+
         def _sector_power_target_constraint(n, sns):
-            """히트펌프 지역별 연간 전력소비 = 목표, 수전해 전국 연간 전력소비 = 목표 (입력시트 B48·B49)"""
+            """히트펌프 지역별 연간 전력소비 = 목표, 수전해 전국 연간 전력소비 = 목표 (입력시트 B48·B49),
+            수전해 지역별 연간 전력소비 ≥ 최소 가동시간 × 설비용량 (B59)"""
             import xarray as _xr
             m = n.model
             w = n.snapshot_weightings['generators'].loc[sns]
@@ -3655,6 +3911,43 @@ def optimize_network(network):
                 lhs = (m.variables['Link-p'].sel(Link=ely, snapshot=sns) * w_da).sum()
                 m.add_constraints(lhs == target, name='Electrolyser-annual-energy')
                 print(f"  [수전해 전력] {len(ely)}개 지역 합 {target / 1e6:,.2f} TWh 고정 (배치·운전 최적화)")
+            flh = getattr(n, 'ely_min_flh', None)
+            if flh:
+                ely = [l for l in n.links.index if l.strip().split('_', 1)[-1] == 'Electrolyser']
+                P = m.variables['Link-p_nom'] if 'Link-p_nom' in m.variables else None
+                dim = P.dims[0] if P is not None else None
+                ext_set = set(P.coords[dim].values) if P is not None else set()
+                ext = [l for l in ely if l in ext_set]
+                fix = [l for l in ely if l not in ext_set and float(n.links.at[l, 'p_nom']) > 0]
+                energy = (m.variables['Link-p'].sel(snapshot=sns) * w_da).sum('snapshot')
+                if ext:
+                    cap = P.sel({dim: ext})
+                    if dim != 'Link':
+                        cap = cap.rename({dim: 'Link'})
+                    m.add_constraints(energy.sel(Link=ext) - flh * cap >= 0, name='Electrolyser-min-FLH-ext')
+                if fix:
+                    rhs = _xr.DataArray([flh * float(n.links.at[l, 'p_nom']) for l in fix], coords={'Link': fix}, dims=['Link'])
+                    m.add_constraints(energy.sel(Link=fix) >= rhs, name='Electrolyser-min-FLH-fix')
+                if ext or fix:
+                    print(f"  [수전해 최소 가동시간] {len(ext) + len(fix)}개 지역: 연간 전력소비 ≥ {flh:,.0f} h × 설비용량")
+            share = getattr(n, 'h2_general_share', None)
+            if share is not None:
+                ely = [l for l in n.links.index if l.strip().split('_', 1)[-1] == 'Electrolyser']
+                pairs = [(l, f"{l.strip().split('_', 1)[0]}_H2_General") for l in ely]
+                pairs = [(l, g) for l, g in pairs if g in n.generators.index]
+                fc = [l for l in n.links.index if l.strip().split('_', 1)[-1] == 'Fuelcell']
+                eta = _xr.DataArray(n.links.loc[ely, 'efficiency'].astype(float).values, coords={'Link': ely}, dims=['Link'])
+                h2_prod = (m.variables['Link-p'].sel(Link=ely, snapshot=sns) * eta * w_da).sum('snapshot')
+                if pairs:
+                    el_p, gen = [p[0] for p in pairs], [p[1] for p in pairs]
+                    h2_gen = ((m.variables['Generator-p'].sel(Generator=gen, snapshot=sns) * w_da).sum('snapshot')
+                              .assign_coords(Generator=el_p).rename({'Generator': 'Link'}))
+                    m.add_constraints(h2_gen - share * h2_prod.sel(Link=el_p) == 0, name='H2-general-demand')
+                if fc:
+                    h2_fc = (m.variables['Link-p'].sel(Link=fc, snapshot=sns) * w_da).sum()
+                    m.add_constraints(h2_fc - (1 - share) * h2_prod.sum() <= 0, name='H2-fuelcell-max')
+                print(f"  [일반 수소수요] 지역별 수전해 수소의 {share:.1%} = 일반수요({len(pairs)}개 지역, 매시간 일정), "
+                      f"연료전지({len(fc)}기) 사용 ≤ 전국 {1 - share:.1%}")
 
         # =====================================================================
         # 선로 유연 운영 설정 — 인터페이스_1 F/G/H열 기반
@@ -4234,6 +4527,7 @@ def optimize_network(network):
                     _dc_fab_re_cfe_constraint(n, sns)
                     _coal_cf_cap_constraint(n, sns)
                     _ess_pcs_constraint(n, sns)
+                    _operating_reserve_constraint(n, sns)
                     _sector_power_target_constraint(n, sns)
                     if getattr(n, 'mga_extra', None):
                         n.mga_extra(n, sns)
@@ -4469,7 +4763,7 @@ def build_final_energy_supply_tables(network):
             series = network.generators_t.p[gen] if gen in network.generators_t.p.columns else _pd.Series(0.0, index=network.snapshots)
             val = float(_np.nansum(series.values))
             # Failsafe·외부 수소 출구(H2_Offtake)는 가상 설비 → 용량 0, 실제 흐름이 있을 때만 기록
-            virtual = 'failsafe' in gen_lower or 'offtake' in gen_lower
+            virtual = 'failsafe' in gen_lower or 'offtake' in gen_lower or 'h2_general' in gen_lower
             cap = 0.0 if virtual else _cap(network.generators, gen)
             if val <= 0 and (virtual or cap <= 0):
                 continue
@@ -4574,8 +4868,9 @@ def build_final_energy_supply_tables(network):
 def build_hydrogen_balance_table(network):
     """
     지역별·전국 수소 수지 (TWh, 분석 기간 가중합)
-      수소 생산 = 수전해 출력, 연료전지 사용 = 연료전지 수소 투입, 외부 공급 = {R}_H2_Offtake
-      지역간 순이동·저장 변화 = 생산 − 연료전지 − 외부 공급 (잔차)
+      수소 생산 = 수전해 출력, 연료전지 사용 = 연료전지 수소 투입, 일반 수소수요 = {R}_H2_General (D59),
+      외부 공급 = {R}_H2_Offtake
+      지역간 순이동·저장 변화 = 생산 − 연료전지 − 일반 수소수요 − 외부 공급 (잔차)
       연료전지 비중 = 연료전지 사용 / 수소 생산
     """
     L = network.links
@@ -4598,6 +4893,7 @@ def build_hydrogen_balance_table(network):
             '수전해 설비 (GW)': float(L.at[e, 'p_nom_opt']) / 1e3 if e in L.index else 0.0,
             '수소 생산 (TWh_H2)': -tot(network.links_t.p1, e),
             '연료전지 사용 (TWh_H2)': tot(network.links_t.p0, f),
+            '일반 수소수요 (TWh_H2)': tot(network.generators_t.p, f'{r}_H2_General'),
             '외부 공급 (TWh_H2)': tot(network.generators_t.p, o),
         }
         rows.append(row)
@@ -4607,9 +4903,11 @@ def build_hydrogen_balance_table(network):
     df = pd.concat([df, nat.to_frame().T], ignore_index=True)
     num = [c for c in df.columns if c != '지역']
     df[num] = df[num].astype(float)
-    df['지역간 순이동·저장 변화 (TWh_H2)'] = df['수소 생산 (TWh_H2)'] - df['연료전지 사용 (TWh_H2)'] - df['외부 공급 (TWh_H2)']
+    df['지역간 순이동·저장 변화 (TWh_H2)'] = (df['수소 생산 (TWh_H2)'] - df['연료전지 사용 (TWh_H2)']
+                                       - df['일반 수소수요 (TWh_H2)'] - df['외부 공급 (TWh_H2)'])
     prod = df['수소 생산 (TWh_H2)']
     df['연료전지 비중 (%)'] = np.where(prod > 1e-9, df['연료전지 사용 (TWh_H2)'] / prod.where(prod > 1e-9) * 100, np.nan)
+    df['일반 수소수요 비중 (%)'] = np.where(prod > 1e-9, df['일반 수소수요 (TWh_H2)'] / prod.where(prod > 1e-9) * 100, np.nan)
     df['외부 공급 비중 (%)'] = np.where(prod > 1e-9, df['외부 공급 (TWh_H2)'] / prod.where(prod > 1e-9) * 100, np.nan)
     return df
 
