@@ -683,6 +683,29 @@ def _apply_h2_general_demand(network, share):
         added += 1
     print(f"  [일반 수소수요] {added}개 지역 일정 소비 수요 추가 (지역별 수전해 생산량 비례)")
 
+def _apply_heat_fallback_shape(network):
+    """
+    열 보조공급(가스 개별난방) {R}_H_Fallback_Gen 출력 = φ_r × 지역 열수요(t)  (p_min_pu = p_max_pu = 열수요/피크, φ_r는 최적화)
+    비용 0·무제한 보조공급이 아무 시간에나 열을 채우면 연간량만 고정된 히트펌프가 열저장 없이 운전 시점을 옮길 수 있음.
+    보조공급이 매시간 열수요의 일정 비율만 맡게 해, 나머지는 HP·CHP·연료전지·열저장이 시간별로 맞추게 한다.
+    """
+    load = network.get_switchable_as_dense('Load', 'p_set')
+    fb = [x for x in network.generators.index
+          if x.endswith('_Fallback_Gen') and 'H2' not in x and str(network.generators.at[x, 'carrier']) == 'heat']
+    done = []
+    for x in fb:
+        bus = network.generators.at[x, 'bus']
+        names = [l for l in network.loads.index[network.loads.bus == bus] if l in load.columns]
+        d = load[names].sum(axis=1) if names else None
+        if d is None or float(d.max()) <= 0:
+            continue
+        shape = (d / float(d.max())).clip(0.0, 1.0)
+        network.generators_t.p_max_pu[x] = shape
+        network.generators_t.p_min_pu[x] = shape
+        done.append(bus.split('_')[0])
+    if done:
+        print(f"  [열 보조공급] {len(done)}개 지역: 출력 = 비율(최적화) × 열수요 시간패턴 ({', '.join(done)})")
+
 def _read_operating_reserve(interface_path):
     """
     interface.xlsx '입력시트' 운영예비력 (PyPSA-Eur operational_reserve / GenX 방식, ESS·양수만 제공)
@@ -727,6 +750,8 @@ def _apply_sector_power_targets(network, targets):
                 Demand_EL_r(t) −= E_r × 열수요_r(t) / Σ_t 열수요_r
       수전해  : 제약 Σ_r Σ_t p_Electrolyser,r = B49 (전력 기준, 설비 배치·운전 시점은 최적화)
                 생산 수소는 연료전지 또는 지역 H2 버스의 외부 공급 {R}_H2_Offtake(sign=−1, 비용 0)로 사용
+                Offtake는 매시간 일정량(p_min_pu = p_max_pu = 1, 수준은 최적화)만 가져감 — 실제 수요처는 일정 공급을
+                요구하므로, 생산 변동은 수소 저장이 흡수해야 함 (시간 제약 없는 무상 흡수원은 인위적 유연성)
                 → 쓰임새도 최적화, 결과의 Hydrogen_Balance 시트에 생산량·연료전지 비중 집계
                 Demand_EL_r(t) ×= (1 − B49 / Σ Demand_EL)   (지역 Demand_EL 비중대로 차감)
     분석 기간이 1년보다 짧으면 목표를 기간 비율로 줄인다. 제약은 _sector_power_target_constraint.
@@ -814,10 +839,11 @@ def _apply_sector_power_targets(network, targets):
         for b in h2_buses:
             name = f"{b.split('_')[0]}_H2_Offtake"
             network.add("Generator", name, bus=b, carrier=network.buses.at[b, 'carrier'], sign=-1.0,
-                        p_nom=1e6, p_nom_extendable=False, marginal_cost=0.0, capital_cost=0.0)
+                        p_nom=0.0, p_nom_extendable=True, p_min_pu=1.0, p_max_pu=1.0,
+                        marginal_cost=0.0, capital_cost=0.0)
         network.ely_energy_target = e
         print(f"  [수전해] 전국 수전해 전력소비 {e / 1e6:,.2f} TWh 고정 ({len(ely)}개 지역 설비 배치·운전은 최적화), "
-              f"생산 수소는 연료전지/외부 공급 중 최적 사용 / Demand_EL × {f:.4f} (지역 비중대로 차감)")
+              f"생산 수소는 연료전지/외부 공급(매시간 일정량) 중 최적 사용 / Demand_EL × {f:.4f} (지역 비중대로 차감)")
 
 def _apply_re_potential_cap(network, share):
     """
@@ -851,6 +877,7 @@ def _apply_re_potential_cap(network, share):
 
 PHS_MAX_HOURS = 6.0
 PHS_EFFICIENCY = 0.866
+PHS_MARGINAL_COST = 1.0  # 천원/MWh, ESS와 같게. 0이면 출력제한 시간에 충·방전 동시 운전(손실로 잉여 소모)이 생김
 HEAT_FALLBACK_COST = 0.0
 
 # 시스템 비용을 '★Unit Cost Projection'에서 읽지 못할 때 쓰는 지역 시트 ESS 식의 비중 (저장부 ×0.6, ESS_Ch·ESS_Disch 각 ×0.2)
@@ -984,8 +1011,10 @@ def _apply_pumped_hydro_structure(network, hours=PHS_MAX_HOURS, eff=PHS_EFFICIEN
             network.add('Bus', phs_bus, carrier='PHS')
         network.stores.loc[s, ['bus', 'carrier', 'e_nom', 'e_initial', 'e_cyclic', 'standing_loss']] = \
             [phs_bus, 'PHS', e_nom, 0.5 * e_nom, True, 0.0]
-        network.add('Link', f'{reg}_Pumped_Ch', bus0=el_bus, bus1=phs_bus, carrier='PHS', p_nom=p_mw, efficiency=eff)
-        network.add('Link', f'{reg}_Pumped_Disch', bus0=phs_bus, bus1=el_bus, carrier='PHS', p_nom=p_mw, efficiency=eff)
+        network.add('Link', f'{reg}_Pumped_Ch', bus0=el_bus, bus1=phs_bus, carrier='PHS', p_nom=p_mw, efficiency=eff,
+                    marginal_cost=PHS_MARGINAL_COST)
+        network.add('Link', f'{reg}_Pumped_Disch', bus0=phs_bus, bus1=el_bus, carrier='PHS', p_nom=p_mw, efficiency=eff,
+                    marginal_cost=PHS_MARGINAL_COST)
         rows.append(f"{reg} {p_mw:,.0f}MW/{e_nom:,.0f}MWh")
     print(f"[양수] {hours:g}h, 충·방전 효율 {eff}: {', '.join(rows)}")
 
@@ -3501,6 +3530,7 @@ def create_network(input_data):
             os.path.abspath(os.path.join(get_base_dir(), 'interface.xlsx')))
         _apply_h2_general_demand(network, _read_h2_general_share(
             os.path.abspath(os.path.join(get_base_dir(), 'interface.xlsx'))))
+        _apply_heat_fallback_shape(network)
 
         # 최종 안전장치: EV 버스 슬랙 활성화 (1e6 원/MWh), EL 버스는 비활성화
         # - EV 버스: 1e6 원/MWh (EV 수요가 EV 버스에 있으므로 필수)
@@ -4811,6 +4841,10 @@ def build_final_energy_supply_tables(network):
             if val <= 0:
                 continue
             tech = _classify_technology(link)
+            if tech == '열' and final_energy == '전력':
+                continue
+            if tech == 'EV_Charger_V2G':
+                tech = 'EV_Charger_V1G'
             
             # 링크 배출량 계산 (CHP 등)
             emissions = 0.0

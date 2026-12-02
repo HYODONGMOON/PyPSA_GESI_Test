@@ -127,8 +127,7 @@ def collect(n, nc_path):
         ('전력(MWh)', 'DR', gen(kind(g.index, 'DR'))),
         ('전력(MWh)', 'ESS_Disch', link_out(kind(L.index, 'ESS_Disch'))),
         ('전력(MWh)', 'EV_Charger', link_in(kind(L.index, 'EV_Charger'))),
-        ('전력(MWh)', 'EV_Charger_V1G', link_in(kind(L.index, 'EV_Charger_V1G'))),
-        ('전력(MWh)', 'EV_Charger_V2G', link_in(kind(L.index, 'EV_Charger_V2G'))),
+        ('전력(MWh)', 'EV_Charger_V1G', link_in(kind(L.index, 'EV_Charger_V1G') + kind(L.index, 'EV_Charger_V2G'))),
         ('전력(MWh)', 'EV_V2G', link_out(kind(L.index, 'EV_V2G'))),
         ('전력(MWh)', 'Fuelcell', link_out(fc)),
         ('전력(MWh)', 'HVDC', float(p0.reindex(columns=kind(L.index, 'HVDC')).fillna(0).abs().mul(w, axis=0).sum().sum())),
@@ -199,7 +198,7 @@ def indicators(df, years=5.0, base_pv=None, base_wt=None, growth_base='input'):
         re = pv + wt
         pv_g, wt_g, hy_g = v('전력(MWh)', '태양광'), v('전력(MWh)', '풍력'), v('전력(MWh)', '수력')
         gen = sum(v('전력(MWh)', k) for k in ('CHP', 'LNG', '석탄', '수력', '원자력', '태양광', '풍력', 'Fuelcell'))
-        ev = v('전력(MWh)', 'EV_Charger') + v('전력(MWh)', 'EV_Charger_V1G') + v('전력(MWh)', 'EV_Charger_V2G')
+        ev = v('전력(MWh)', 'EV_Charger') + v('전력(MWh)', 'EV_Charger_V1G')
         hp, ely = v('수요', 'HP 투입(MWh)'), v('수요', '전해조 투입(MWh)')
         cons = v('수요', '전력부하(MWh)') + ev + hp + ely
         new_dem = v('수요', '  데이터센터(MWh)') + v('수요', '  반도체 Fab(MWh)')
